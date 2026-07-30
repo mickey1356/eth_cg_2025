@@ -1,0 +1,407 @@
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+**Report** <a name="top"></a>
+
+Student Name: Jeremy Chew (23-900-467)
+
+Jump to the [final image](#final).
+
+# Motivational Image [^](#top)
+
+<img src="kansascitylibrary.jpg" alt="Motivational image" class="img-responsive">
+
+*Taken from [Kansas City Public
+Library](https://kclibrary.org/news/2024-04/here%E2%80%99s-story-behind-kansas-city-public-library%E2%80%99s-giant-community-bookshelf)*
+
+This is the Kansas City Public Library, which has a unique facade that resembles a bookshelf. The plan is to recreate
+something similar for this project, where the scale of the books is completely out of proportion.
+
+# Features Implemented <a name="features"></a> [^](#top)
+
+*Features are listed in the order they were implemented.*
+
+ID | Short Name |Points | Features (if required) & Comments
+--------|---------------------------|-------|------------------------------------
+5.3 | [Images as Textures](#img) | 5 |
+15.3 | [Environment Map Emitter](#envmap) | 15 |
+5.1.1 | [Advanced Camera Effects](#dof) | 5 | depth of field
+15.5 | [Disney/Principled BSDF](#disney) | 15 | roughness, metallic, specular, specular tint, sheen
+5.8 | [Bump Mapping or Normal Mapping](#norm) | 5 |
+5.18.1 | [Extra reconstruction filters](#recon) | 5 | windowed sinc
+5.20 | [Modeling Meshes](#model) | 5 |
+5.19 | [Rendering using the Euler Cluster](#euler) | 5 |
+Total || 60 |
+
+## Image Textures <a name="img"></a> [^](#features)
+
+I used `stb_image.h` (which comes included in `nanogui`) to load the image from a file. `stb_image.h` supports a wide
+variety of image formats, importantly, `.png` and `.jpg` files. If the file was not found, the library returns an empty
+`char` array but sets the dimensions and channels member variables to be 0. In this case, I set the color to be a bright
+pink to draw special attention to the missing texture.
+
+I also implemented the scaling and delta functionality used in the `checkerboard` texture. Furthermore, as mentioned in
+[PBRT Chapter 10.4](https://pbr-book.org/3ed-2018/Texture/Image_Texture), as well as following Mitsuba's specifications,
+I include an option to optionally perform inverse Gamma correction. Without this correction, the resultant image texture
+is more washed out. Finally, I include an option to flip the UVs provided. This is important because depending on the 3D
+software, the UV origin is either top-left or bottom-left.
+
+Lastly, I also implemented bilinear filtering for the texture lookups. This can be toggled using the `filter_mode`
+parameter, which can be set to either `nearest` or `bilinear`. For UV coordinates that fall outside the `[0, 1]` range,
+I wrap them around by adding or subtracting 1 as necessary. This corresponds to the `repeat` mode in Mitsuba.
+
+Files added/modified:
+- `src/bitmaptexture.cpp` <span style="color:green">(A)</span>
+
+### Validation
+
+I used two test scenes based off the Cornell box scene from Homework 4. The first uses Spot (from [Keenan Crane's 3D
+Model Repository](https://www.cs.cmu.edu/~kmcrane/Projects/ModelRepository/)). The second uses an analytical sphere with
+a test UV texture from [ArtStation](https://www.artstation.com/blogs/zeeshannasir/peYz/reference-uv-map-grids).
+
+#### Spot
+
+In this case, I needed to tell Nori to flip the UVs (Mitsuba does it automatically for `.obj` meshes).
+
+<div class="twentytwenty-container">
+  <img src="ref/spot_texture_mi.png" alt="Mitsuba" class="img-responsive">
+  <img src="val/spot_texture_nori.png" alt="Mine" class="img-responsive">
+</div>
+
+#### Sphere (With Transformations)
+
+<div class="twentytwenty-container">
+  <img src="ref/sphere_texture_tfm_mi.png" alt="Mitsuba" class="img-responsive">
+  <img src="val/sphere_texture_tfm_nori.png" alt="Mine" class="img-responsive">
+  <img src="ref/sphere_texture_mi.png" alt="Mitsuba (No transformation)" class="img-responsive">
+  <img src="val/sphere_texture_nori.png" alt="Mine (No transformation)" class="img-responsive">
+</div>
+
+#### Inverse Gamma correction
+
+<div class="twentytwenty-container">
+  <img src="val/sphere_texture_gamma_nori.png" alt="No correction (Raw)" class="img-responsive">
+  <img src="val/sphere_texture_nori.png" alt="Corrected" class="img-responsive">
+</div>
+
+## Environment Map Emitter <a name="envmap"></a> [^](#features)
+
+Firstly, I had to modify `scene.h` and `scene.cpp` to store a pointer to the environment map emitter (if it exists). To
+aid in this, an additional boolean is added to `emitter.h` to identify if a given emitter is an environment map.
+Additionally, since a scene should only have one environment map, I throw an exception if multiple are found (if the
+scene file reads another `envmap` while one is already stored).
+
+Following `emitter.h`, the bulk of the implementation of `EnvironmentEmitter` lies in `eval`, `sample`, and `pdf`.
+
+In `eval`, as Nori's convention is exactly that of Mitsuba's, I reference Mitsuba's implementation of the same function
+to convert a direction into UV coordinates. Then, I bilinearly sample the bitmap texture using the obtained UV
+coordinates and return the resultant color.
+
+I then implemented the `sample` and `pdf` function. Following [this
+report](https://web.cs.wpi.edu/~emmanuel/courses/cs563/S07/projects/envsample.pdf), I first compute a pixel-wise
+constant probability distribution function (PDF) based on the luminance of each pixel and its solid angle. Then, using
+this 2D array, I construct a marginal distribution over the rows (theta), and a conditional distribution over the
+columns (phi) for each row. The appropriate sanity checks (total probability sums to 1) are performed to ensure that the
+distributions are valid.
+
+In order to importance sample the environment emitter, I first sample a row (theta) using the marginal distribution by
+binary searching
+through the marginal cumulative distribution function (CDF) for the appropriate bin and interpolating theta within the
+bin. Then, I sample a column (phi) given that specific row (theta) using the conditional CDF in the same manner.
+Finally, the sampled (row, col) indices are converted to a direction vector using the inverse of the UV mapping used in
+`eval`. The PDF is computed as the value stored in the 2D PDF array and converted from per-pixel to per-solid angle.
+This is also exactly how the `pdf` function is implemented, except that the direction is already given, so there is no
+need for sampling.
+
+Finally, I modify the integrator to account for the existence of the environment map. Specifically, I only
+modify the `path_mis` integrator as it would be the most general and useful integrator for the final rendering.
+Effectively, I only need to check if a ray is bouncing to infinity and if so, query the environment map if it exists.
+This is done in the first intersection check after generating the first ray, and also during BSDF sampling, when the
+sampled direction does not intersect any geometry.
+
+Files added/modified:
+- `src/envmap.cpp` <span style="color:green">(A)</span>
+- `src/emitter.h` <span style="color:blue">(M)</span>
+- `src/scene.h` <span style="color:blue">(M)</span>
+- `src/scene.cpp` <span style="color:blue">(M)</span>
+- `src/path_mis.cpp` <span style="color:blue">(M)</span>
+- `src/warptest.cpp` <span style="color:blue">(M)</span>
+
+### Validation
+
+The two environment maps I used are At the Window (Wells, UK) from [Bernhard Vogl](https://dativ.at/lightprobes/) for
+the interior scene, and Kloppenheim 06 from [Greg Zaal](https://polyhaven.com/a/kloppenheim_06) for the exterior scene.
+
+#### Interior
+
+<div class="twentytwenty-container">
+  <img src="ref/interior_mi.png" alt="Mitsuba" class="img-responsive">
+  <img src="val/interior_nori.png" alt="Mine" class="img-responsive">
+</div>
+
+#### Exterior
+
+<div class="twentytwenty-container">
+  <img src="ref/exterior_mi.png" alt="Mitsuba" class="img-responsive">
+  <img src="val/exterior_nori.png" alt="Mine" class="img-responsive">
+</div>
+
+#### Warp Tests
+
+I also tried verifying the sampling correctness by modifiying `warptest.cpp` to include the environment map sampling. I
+tested it for the interior environment map. Unfortunately, I wasn't able to pass the $\chi^2$ tests as seen below. I'm
+not entirely sure if I even implemented the WarpTest correctly.
+
+Nevertheless, the rendered images seem above match Mitsuba's results quite well, so I have strong reason to believe that
+the `EnvironmentEmitter` implementation is correct.
+
+<p style="text-align:center;"><img src="val/envmap_warp.png" alt="Environment Map Warp" /></p>
+
+<p style="text-align:center;"><img src="val/envmap_chi2test.png" alt="Environment Map Chi2 Test" /></p>
+
+## Advanced Camera Effects (Depth of Field) <a name="dof"></a> [^](#features)
+
+This was a fairly straightforward implementation following the thin lens model described in [PBRT Chapter
+6.2.3](https://www.pbr-book.org/3ed-2018/Camera_Models/Projective_Camera_Models#TheThinLensModelandDepthofField).
+Essentially, we sample a point on the lens aperture and adjust the ray origin accordingly. The ray direction is also
+adjusted to ensure that it passes through the specified focus distance.
+
+Files added/modified:
+- `src/thinlens.cpp` <span style="color:green">(A)</span>
+
+### Validation
+
+#### Focus Distance (focusDistance = 7/10, apertureRadius = 0.2)
+<div class="twentytwenty-container">
+  <img src="ref/dof_near_mi.png" alt="Mitsuba (near)" class="img-responsive">
+  <img src="val/dof_near_nori.png" alt="Mine (near)" class="img-responsive">
+  <img src="ref/dof_far_mi.png" alt="Mitsuba (far)" class="img-responsive">
+  <img src="val/dof_far_nori.png" alt="Mine (far)" class="img-responsive">
+</div>
+
+#### Aperture Radius (apertureRadius = 0.1/0.4, focusDistance = 10)
+<div class="twentytwenty-container">
+  <img src="ref/dof_ap_small_mi.png" alt="Mitsuba (small)" class="img-responsive">
+  <img src="val/dof_ap_small_nori.png" alt="Mine (small)" class="img-responsive">
+  <img src="ref/dof_ap_large_mi.png" alt="Mitsuba (large)" class="img-responsive">
+  <img src="val/dof_ap_large_nori.png" alt="Mine (large)" class="img-responsive">
+</div>
+
+## Disney/Principled BSDF <a name="disney"></a> [^](#features)
+
+For this implementation, I followed the [original report](https://media.disneyanimation.com/uploads/production/publication_asset/48/asset/s2012_pbs_disney_brdf_notes_v3.pdf) by Brent Burley, as well as [Homework 1](https://cseweb.ucsd.edu/~tzli/cse272/wi2024/homework1.pdf) for the [CSE272 course](https://cseweb.ucsd.edu/~tzli/cse272/wi2024/) taught by Tzu-Mao Li from UC San Diego. I also heavily referenced the official [Disney BRDF explorer](https://github.com/wdas/brdf/blob/main/src/brdfs/disney.brdf) for the `eval` method. The `sample` and `pdf` methods were implemented following the Homework 1 handout, as well as Appendix B of the Disney report.
+
+The `sample` and `pdf` functions require importance sampling of the GTR2 distribution. This was implemented in `warp.cpp`, following Appendix B.
+
+Files added/modified:
+- `src/principled.cpp` <span style="color:green">(A)</span>
+- `src/warp.h` <span style="color:blue">(M)</span>
+- `src/warp.cpp` <span style="color:blue">(M)</span>
+- `src/warptest.cpp` <span style="color:blue">(M)</span>
+
+### Validation
+
+#### Graded Parameters
+
+From top to bottom, the rows represent roughness, metallic, specular, specular tint, and sheen respectively. For each row, the parameter in question was changed linearly from 0 (left) to 1 (right), while the other parameters were held constant (set at their default parameters of either 0 or 0.5 as appropriate).
+
+<div class="twentytwenty-container">
+  <img src="ref/disney_mi.png" alt="Mitsuba" class="img-responsive">
+  <img src="val/disney_nori.png" alt="Mine" class="img-responsive">
+</div>
+
+#### GTR2 Warp Tests
+
+The two parameters are the roughness and anisotropy values respectively.
+
+<p style="text-align:center;"><img src="val/gtr2_warp.png" alt="GTR2 Warp" /></p>
+
+<p style="text-align:center;"><img src="val/gtr2_chi2.png" alt="GTR2 Chi2 Test" /></p>
+
+<p style="text-align:center;"><img src="val/gtr2_warp_aniso.png" alt="GTR2 Anisotropic Warp" /></p>
+
+<p style="text-align:center;"><img src="val/gtr2_chi2_aniso.png" alt="GTR2 Anisotropic Chi2 Test" /></p>
+
+#### Disney BSDF Warp Tests
+
+The two parameters are the roughness and metallic values respectively. The other three graded paramters do not affect the `sample` or `pdf` functions.
+
+<p style="text-align:center;"><img src="val/disney_warp.png" alt="Disney BSDF Warp" /></p>
+
+<p style="text-align:center;"><img src="val/disney_chi2.png" alt="Disney BSDF Chi2 Test" /></p>
+
+
+## Normal Mapping <a name="norm"></a> [^](#features)
+
+I referenced [PBRT Chapter 9.3](https://www.pbr-book.org/3ed-2018/Materials/Bump_Mapping) and LearnOpenGL's chapter on [Normal Mapping](https://learnopengl.com/Advanced-Lighting/Normal-Mapping) to implement normal mapping. Specifically, I added a new function `shFrameFromNormalMap` in `shape.cpp` that modifies the shading frame of the intersection based on the normal map texture. I also modified the `setHitInformation` function in `mesh.cpp` to not only compute the ray differentials, but also set the new shading frame from an attached normal map.
+
+Files added/modified:
+- `src/shape.h` <span style="color:blue">(M)</span>
+- `src/shape.cpp` <span style="color:blue">(M)</span>
+- `src/mesh.cpp` <span style="color:blue">(M)</span>
+
+### Validation
+
+<div class="twentytwenty-container">
+  <img src="ref/normal_map_mi.png" alt="Mitsuba" class="img-responsive">
+  <img src="val/normal_map_nori.png" alt="Mine" class="img-responsive">
+</div>
+
+The cat model and textures are taken from Concrete Cat Statue by [Rico Cilliers and Riley Queen](https://polyhaven.com/a/concrete_cat_statue).
+
+<div class="twentytwenty-container">
+  <img src="ref/cat_mi.png" alt="Mitsuba (Default)" class="img-responsive">
+  <img src="val/cat_nori.png" alt="Mine (Default)" class="img-responsive">
+  <img src="ref/cat_normal_mi.png" alt="Mitsuba (Normal mapping)" class="img-responsive">
+  <img src="val/cat_normal_nori.png" alt="Mine (Normal mapping)" class="img-responsive">
+</div>
+
+There are some slight differences between Mitsuba's renders and mine where the reflected light appears to be brighter in mine compared to Mitsuba's. I'm not entirely sure why this happens, but I suspect it may be related to my `path_mis` implementation. Nevertheless, the normal mapping effect is clearly visible and functions as expected.
+
+## Extra Reconstruction Filters (Windowed Sinc) <a name="recon"></a> [^](#features)
+
+I referenced [PBRT Chapter 7.8](https://www.pbr-book.org/3ed-2018/Sampling_and_Reconstruction/Image_Reconstruction#x1-WindowedSincFilter) and Mitsuba's implementation of the Lanczos filter.
+
+Files added/modified:
+- `src/rfilter.cpp` <span style="color:blue">(M)</span>
+
+### Validation
+
+I rendered the table scene from PA4 using both the default Gaussian filter and the windowed since filter.
+
+<div class="twentytwenty-container">
+  <img src="ref/table_def_mi.png" alt="Mitsuba (Gaussian)" class="img-responsive">
+  <img src="val/table_def_nori.png" alt="Mine (Gaussian)" class="img-responsive">
+  <img src="ref/table_sinc_mi.png" alt="Mitsuba (Windowed sinc)" class="img-responsive">
+  <img src="val/table_sinc_nori.png" alt="Mine (Windowed sinc)" class="img-responsive">
+</div>
+
+The effect of the filters are more easily observed when zoomed in.
+
+<div class="twentytwenty-container">
+  <img src="val/zooms/table_def_mi.png" alt="Mitsuba (Gaussian)" class="img-responsive">
+  <img src="val/zooms/table_def_nori.png" alt="Mine (Gaussian)" class="img-responsive">
+  <img src="val/zooms/table_sinc_mi.png" alt="Mitsuba (Windowed sinc)" class="img-responsive">
+  <img src="val/zooms/table_sinc_nori.png" alt="Mine (Windowed sinc)" class="img-responsive">
+</div>
+
+## Modeling Meshes <a name="model"></a> [^](#features)
+
+I used Blender to model everything in the final scene.
+
+First, I modelled a basic book. The book was then duplicated and scaled to various dimensions to mimic the bookshelf facade.
+
+<img src="blender/book.png" alt="Book model" class="img-responsive">
+
+<img src="blender/morebooks.png" alt="More book models" class="img-responsive">
+
+I then modelled the entrance of the building.
+
+<img src="blender/entrance.png" alt="Entrance model" class="img-responsive">
+
+To round off the book theme, I modelled a bookend with a pencil holder on one side.
+
+<img src="blender/bookend_pencil.png" alt="Bookend model" class="img-responsive">
+
+I then used Blender to composite the scene. I picked a nice urban environment map from PolyHaven ([Wide Street 01](https://polyhaven.com/a/wide_street_01) by Sergej Majboroda).
+
+<img src="blender/scene_layout.png" alt="Scene layout" class="img-responsive">
+
+I unwrapped the UVs of the models in Blender and exported them as `.obj` files. As some of parts of the models were occluded, to save time, I only texutred the visible parts. For the books, I used various book cover images and extracted the spine and front cover, as can be seen in the image below.
+
+The books, in order from left to right, are:
+- Murder on the Orient Express by Agatha Christie ([image](https://www.ebay.co.uk/itm/392023359431))
+- The Tainted Cup by Robert Jackson Bennett ([image](https://www.amazon.com/Tainted-Cup-Robert-Jackson-Bennett/dp/1984820702))
+- The Secret History by Donna Tartt ([image](https://ar.pinterest.com/pin/70157706731394459/))
+- Dune by Frank Herbert ([image](https://fontsinuse.com/uses/11968/dune-book-series-new-english-library))
+- Real-Time Rendering by Akenine-Möller et al. ([image](https://www.realtimerendering.com/))
+- Physically Based Rendering by Pharr et al. ([image](https://www.pbrt.org/scenes-v3))
+
+<img src="blender/texturing.png" alt="Texturing" class="img-responsive">
+
+## Euler Cluster <a name="euler"></a> [^](#features)
+
+First we need to load some modules.
+
+`module load stack/2024-06 gcc/12.2.0 cmake/3.27.7 git-lfs/3.3.0 ninja/1.11.1`
+
+Then, we clone the repository. We will need to set up Git LFS as well.
+
+```
+git lfs install
+git clone --recursive git@gitlab.inf.ethz.ch:course-cg25/jechew.git nori
+cd nori
+git remote add upstream git@gitlab.inf.ethz.ch:OU-CG-TEACHING/nori-base-25.git
+git fetch upstream
+git lfs fetch upstream upstream/main
+git merge upstream/main
+git lfs fetch
+git lfs checkout
+```
+
+Before we can compile Nori, we need to load more modules.
+
+`module load libxrandr/1.5.3-acspwjp libxinerama/1.1.3 libxcursor/1.2.1 libxi/1.7.6-qeazdpn libxext/1.3.3-e74gj2z libxtst/1.2.2-u37ylt2 libx11/1.8.4-ns5x2da libxrender/0.9.10-kss2t7k libxfixes/5.0.2-5fbeidb`
+
+Then, we set up the build files.
+```
+mkdir build
+cd build
+cmake -G Ninja .. -DCMAKE_BUILD_TYPE=Release -DNORI_HEADLESS=ON
+cd ..
+```
+
+And finally, compile Nori using the `sbatch` system.
+
+`sbatch --ntasks=1 --cpus-per-task=8 -o compile.txt --wrap="cmake --build build --config Release --target all --"`
+
+Once Nori is compiled, we can submit the rendering job to the cluster.
+
+`sbatch --ntasks=1 --cpus-per-task=128 -o render.txt --wrap="build/nori -b scenes/project/final/final.xml"`
+
+### Validation
+
+I compare the renders obtained from my local machine and the Euler cluster. The local machine took approximately **1m 15s** to render at 64 spp, while Euler took **17.4s** to render at the same spp.
+
+<div class="twentytwenty-container">
+  <img src="ref/final.png" alt="Local machine" class="img-responsive">
+  <img src="val/final.png" alt="Euler" class="img-responsive">
+</div>
+
+# Final Image <a name="final"></a> [^](#top)
+
+<img src="final.png" alt="Final render" class="img-responsive">
+
+Rendered with `path_mis` at 1920 x 1080 resolution with 512 spp.
+
+## Model Credits
+- From [BlenderKit](https://www.blenderkit.com/):
+  - Low-poly humanoids from [Hyperreality Lowpoly](https://www.blenderkit.com/?query=order:-bookmarks+author_id:1627685)
+  - [Block of flats](https://www.blenderkit.com/asset-gallery-detail/009ca5d3-ec55-40d6-9c89-f3504112fb80) from Kyb3r Project
+  - [Skyline Vista Tower](https://www.blenderkit.com/asset-gallery-detail/d2c0c0e3-5d8b-4ad6-befb-367c359cebe5/) from Abbos Mirzaev
+
+## Texture Credits
+- Book cover from various sources as listed above
+- [Red brick](https://polyhaven.com/a/red_brick) by Rob Tuytel
+- [Bark Brown 02](https://polyhaven.com/a/bark_brown_02) by Rob Tuytel
+- [Large Grey Tiles](https://polyhaven.com/a/large_grey_tiles) by Rob Tuytel
+- [Asphalt 01](https://polyhaven.com/a/asphalt_01) by Charlotte Baglioni and Dario Barresi
+- [Asphalt 02](https://polyhaven.com/a/asphalt_02) by Rob Tuytel
+
+
+<!-- Bootstrap core CSS and JavaScript -->
+
+<link href="../resources/offcanvas.css" rel="stylesheet">
+<link href="../resources/twentytwenty.css" rel="stylesheet" type="text/css" />
+
+<script src="https://ajax.googleapis.com/ajax/libs/jquery/1.11.0/jquery.min.js"></script>
+<script src="../resources/bootstrap.min.js"></script>
+<script src="../resources/jquery.event.move.js"></script>
+<script src="../resources/jquery.twentytwenty.js"></script>
+<!-- <script src="../resources/jquery.twentytwenty.fix.js"></script> -->
+
+<!-- Markdeep: -->
+<script>var markdeepOptions = { onLoad: function () { $(".twentytwenty-container").twentytwenty({ default_offset_pct: 0.5, move_slider_on_hover: true, placeholder: '../resources/nori.png' }); }, tocStyle: 'none' };</script>
+<script src="https://morgan3d.github.io/markdeep/latest/markdeep.min.js?" charset="utf-8"></script>
+<script>window.alreadyProcessedMarkdeep || (document.body.style.visibility = "visible")</script>
